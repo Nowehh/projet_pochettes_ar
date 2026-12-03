@@ -12,7 +12,7 @@ The code, comments and identifiers are in French. This README and [docs/concepts
 
 ## What it does
 
-- **Five reference albums** (Abbey Road, Rumours, Nevermind, OK Computer, Random Access Memories), each with a hand-built animated object.
+- **Five reference albums** (Abbey Road, Rumours, Nevermind, OK Computer, Random Access Memories), recognized from the start. Their object is composed by the AI like any other cover; the earlier hand-built models remain available (key `g`).
 - **Any other cover.** It is detected as a large still square, straightened, and tracked at once.
   - A local vision AI describes it; the album is named only if MusicBrainz and the official cover confirm it.
   - A local text AI composes an object, built from **existing 3D models** (762 CC0 low-poly models) plus simple shapes.
@@ -27,7 +27,7 @@ Every addition can be switched off to get the earlier behaviour back:
 | --- | --- |
 | `o` | Shadows off: the original light, identical to before |
 | `b` | Primitives only, with no model library |
-| `g` | Hand-made models instead of AI-generated ones |
+| `g` | The 5 reference albums: AI-composed object → TripoSR model → hand-built model |
 
 ## How a frame is processed
 
@@ -75,10 +75,10 @@ Without Ollama, an unknown cover gets a fallback object (a record player). Witho
 | `l` | Pose smoothing on / off |
 | `o` | Shadows on / off |
 | `b` | Next objects: library + primitives, or primitives only |
-| `r` | Regenerate the object of the discovered cover in view |
+| `r` | Regenerate the object of the cover in view |
 | `v` | Next version of that object |
 | `n` | Capture the cover placed in the guide frame |
-| `g` | AI-generated or hand-made models for the 5 albums |
+| `g` | The 5 reference albums: AI-composed, TripoSR or hand-built model |
 | `i` `c` `m` `p` `d` | Info panel, outline, model, pause, automatic discovery |
 | `q` | Quit |
 

@@ -72,3 +72,18 @@ def test_modele_ia_anime_et_rendu_en_couleur(tmp_path):
     couverts = (image != fond).any(axis=2)
     bleu, rouge = image[couverts][:, 0].astype(int), image[couverts][:, 2].astype(int)
     assert (bleu > rouge).any() and (rouge > bleu).any()  # les deux couleurs, interpolées
+
+
+def test_album_de_reference_compose_puis_touche_g(tmp_path):
+    """Les 5 albums ont, comme les pochettes découvertes, un objet composé par l'IA ; la
+    touche g passe de lui au modèle TripoSR, puis au modèle fait main, puis revient."""
+    ecrire_modele_ia(tmp_path)
+    catalogue = Catalogue(dossier_cache=tmp_path)
+    compose = Catalogue().objet("fleetwood_mac_rumours")  # n'importe quel objet fait l'affaire
+    catalogue.ajouter_genere(ALBUM, compose, {"modele": "compose"})
+    catalogue.ajouter_genere("pochette_x", compose, {"modele": "compose"})
+    assert catalogue.source(ALBUM) == "composé" and catalogue.objet(ALBUM) is compose
+    assert catalogue.changer_etat() == "IA" and catalogue.source(ALBUM) == "IA"
+    assert catalogue.changer_etat() == "classique" and "billet" in catalogue.objet(ALBUM).noms_parties
+    assert catalogue.source("pochette_x") == "composé"  # une pochette découverte n'a que lui
+    assert catalogue.changer_etat() == "composé" and catalogue.objet(ALBUM) is compose

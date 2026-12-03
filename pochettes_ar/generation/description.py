@@ -31,7 +31,8 @@ CONSIGNE = """Tu regardes la pochette d'un album de musique. Réponds en JSON av
 - "couleurs" : les 3 couleurs dominantes, en hexadécimal ("#rrggbb").
 - "objets_anglais" : 1 à 4 objets concrets DISTINCTS visibles sur l'image, en anglais, au singulier, 1 à 3
   mots chacun, le principal d'abord (ex. ["banana"], ["prism", "rainbow"], ["woman", "car"]).
-  Des objets entiers, pas leurs morceaux (pas "peel", "stem", "shadow")."""
+  Des objets entiers, pas leurs morceaux (pas "peel", "stem", "shadow"), ni le sol ou le décor
+  (pas "road", "street", "water", "sky", "wall", "zebra crossing")."""
 
 SCHEMA = {
     "type": "object",

@@ -225,3 +225,24 @@ def test_changer_de_mode(tmp_path):
 
 def test_lumiere_des_ombres():
     assert DIRECTION_LUMIERE_OMBRES[1] > 0  # elle vient d'au-dessus de la pochette
+
+
+def test_arranger_les_erreurs_habituelles_de_l_ia(petite_bibliotheque):
+    """Ce que l'IA a produit pour Abbey Road : une dalle pour le passage piéton, des modèles à
+    la taille de leurs proportions, empilés au même endroit."""
+    def piece(forme, modele, taille, position=(0, 0.5, 0)):
+        return {"forme": forme, "modele": modele, "position": list(position), "taille": list(taille),
+                "rotation": [0, 0, 0], "couleur": "#000000", "brillance": 0.2, "tourne_sur_soi": "aucun"}
+    c = {"nom": "x", "animation": "aucune", "pieces": [
+        piece("modele", "voitures/basic_car", (0.5, 0.4, 1.0)),
+        piece("modele", "nourriture/banana", (0.3, 0.2, 1.0)),
+        piece("boite", "", (10, 0.4, 10), (0, 0.2, 0)),  # le « sol »
+        piece("sphere", "", (1, 1, 1), (0, 8, 0))]}
+    c = compo.arranger(c, petite_bibliotheque)
+    assert [p["forme"] for p in c["pieces"]] == ["modele", "modele", "sphere"]  # plus de dalle
+    voiture, banane = c["pieces"][:2]
+    assert max(voiture["taille"]) == pytest.approx(compo.TAILLE_MODELES)  # agrandis ensemble
+    assert max(banane["taille"]) == pytest.approx(compo.TAILLE_MODELES)
+    # Côte à côte le long de x, posés au sol, sans se toucher.
+    assert voiture["position"][0] + voiture["taille"][0] / 2 < banane["position"][0] - banane["taille"][0] / 2
+    assert voiture["position"][1] == pytest.approx(voiture["taille"][1] / 2)

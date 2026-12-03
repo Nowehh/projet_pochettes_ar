@@ -11,6 +11,8 @@ toute réponse dans les bornes, et VINYLE sert d'objet de repli si rien n'est ex
 
 import re
 
+import numpy as np
+
 from pochettes_ar.generation import ollama
 
 MODELES_TEXTE = ["qwen3:8b", "qwen2.5:7b", "llama3.1:8b"]
@@ -243,6 +245,10 @@ Si un modèle de la liste représente le sujet entier, utilise-le, seul ou avec 
 formes simples pour d'AUTRES éléments distincts de la pochette (un soleil, un socle, un
 nuage…). N'ajoute jamais de forme simple pour un morceau d'un modèle déjà placé (pas de tige
 sur une banane, pas de roue sur une voiture) : le modèle est déjà complet. Au plus 8 pièces.
+Pas de pièce pour le sol ou le décor (route, rue, passage piéton, eau, ciel, mur, fond) : la
+pochette elle-même sert de sol. Les pièces ne se chevauchent pas : place-les côte à côte.
+"taille" est en unités du cube de 10 (un personnage mesure environ 6 de haut), PAS les
+proportions de la liste.
 
 Formes simples : "boite" (pavé), "sphere", "cylindre" (axe vertical y), "cone" (axe
 vertical, pointe vers le haut).
@@ -368,6 +374,65 @@ def composer_avec_bibliotheque(description, couleurs=(), bibliotheque=None, mode
         if piece["forme"] == MODELE and piece.get("modele") not in permis:
             piece["forme"] = "boite"
             piece.pop("modele", None)
+    composition = arranger(composition, bibliotheque)
     composition.update(modele=modele, mode="bibliotheque", recherche=plan,
                        candidats=[f["id"] for f in trouves])
+    return composition
+
+
+# --- Arrangement : ce que le petit modèle de langage rate presque toujours ---------------------
+# Mesuré sur les 5 albums de référence : il pose une dalle géante pour le sol (route, passage
+# piéton) alors que la pochette EST le sol ; il recopie les proportions d'un modèle (0.32 x 1 x
+# 0.18) comme taille, d'où des personnages minuscules à côté des formes simples ; il empile
+# plusieurs modèles au même endroit. On corrige ces trois points par des règles simples.
+
+TAILLE_MODELES = 6.0  # plus grand côté du plus grand modèle, dans le cube de 10 unités
+ECART = 0.5  # entre deux modèles posés côte à côte
+
+
+def _est_sol(piece):
+    """Forme simple plate et très étendue : un sol, un fond, une route…"""
+    l, h, p = piece["taille"]
+    return piece["forme"] != MODELE and max(l, p) >= 5 and h <= 0.12 * max(l, p)
+
+
+def arranger(composition, bibliotheque):
+    """Retire les sols, met les modèles à une taille lisible et sépare ceux qui se chevauchent
+    (posés au sol, en rang le long de x, dans l'ordre choisi par l'IA)."""
+    pieces = [p for p in composition["pieces"] if not _est_sol(p)] or composition["pieces"]
+    modeles = [p for p in pieces if p["forme"] == MODELE and p.get("modele") in bibliotheque.par_id]
+    if modeles:
+        # Taille réelle de chaque modèle : échelle uniforme s = min(taille / proportions)
+        # (comme dans construction.py). Trop petits ? Toute la composition est agrandie d'un même
+        # facteur (tailles et positions) : les formes simples gardent leur rapport aux modèles.
+        dims = [np.array(bibliotheque.par_id[p["modele"]]["dimensions"], float) for p in modeles]
+        reelles = [d * min(np.array(p["taille"]) / np.maximum(d, 1e-6)) for p, d in zip(modeles, dims)]
+        plus_grand = max(float(r.max()) for r in reelles)
+        if plus_grand < TAILLE_MODELES / 2:
+            k = TAILLE_MODELES / max(plus_grand, 1e-6)
+            reelles = [r * k for r in reelles]
+            for p in pieces:
+                p["taille"] = [round(float(v) * k, 3) for v in p["taille"]]
+                p["position"] = [round(float(v) * k, 3) for v in p["position"]]
+            for p, r in zip(modeles, reelles):
+                p["taille"] = [round(float(v), 3) for v in r]
+            # Une forme plate qui n'était pas un sol à l'échelle de l'IA peut le devenir.
+            pieces = [p for p in pieces if p["forme"] == MODELE or not (
+                max(p["taille"][0], p["taille"][2]) >= 0.8 * TAILLE_MODELES
+                and p["taille"][1] <= 0.25 * max(p["taille"][0], p["taille"][2]))]
+        # Chevauchement (au sol, dans le plan x-z) ? Alors on les pose en rang.
+        def boite(p, r):
+            return p["position"][0] - r[0] / 2, p["position"][0] + r[0] / 2, p["position"][2] - r[2] / 2, p["position"][2] + r[2] / 2
+
+        def chevauchent(a, b):
+            return a[0] < b[1] and b[0] < a[1] and a[2] < b[3] and b[2] < a[3]
+
+        boites = [boite(p, r) for p, r in zip(modeles, reelles)]
+        if any(chevauchent(boites[i], boites[j]) for i in range(len(boites)) for j in range(i)):
+            largeurs = [float(r[0]) for r in reelles]
+            x = -(sum(largeurs) + ECART * (len(largeurs) - 1)) / 2
+            for p, r, l in zip(modeles, reelles, largeurs):
+                p["position"] = [round(x + l / 2, 3), round(float(r[1]) / 2, 3), 0.0]
+                x += l + ECART
+    composition["pieces"] = pieces
     return composition

@@ -24,6 +24,8 @@ b : composition des prochains objets avec la bibliothèque de modèles, ou en fo
 """
 
 import argparse
+import json
+import shutil
 import time
 from pathlib import Path
 
@@ -65,10 +67,26 @@ class Application:
         self.candidat = None  # quadrilatère inconnu en cours d'observation (affichage)
         self.visible = None  # pochette découverte visible à l'image précédente (touches r, v)
 
-        # Pochettes découvertes lors des lancements précédents : reconnues et animées sans IA.
+        # Albums de référence (albums/) : leur objet est composé par l'IA comme pour une pochette
+        # découverte (régénérable, avec versions) ; le modèle fait main reste derrière la touche g.
+        self.albums = {r.id: r.titre for r in self.reconnaisseur.references}
+        self.fichiers_albums = {k: v["fichier"] for k, v in
+                                json.loads((RACINE / "albums" / "albums.json").read_text()).items()}
+        self.echecs = set()  # albums dont la génération a échoué (IA absente) : pas de nouvel essai
+
+        # Objets générés lors des lancements précédents : reconnus et animés sans IA.
         for resultat, reference in self.generateur.charger_cache():
-            if self.reconnaisseur.ajouter_reference(resultat.id, resultat.titre_affiche, reference):
+            if resultat.id in self.albums:  # déjà indexé depuis albums/
+                self._titre_album(resultat)
+                self.reconnaisseur.renommer(resultat.id, resultat.titre_affiche)
                 self.catalogue.ajouter_genere(resultat.id, resultat.objet, resultat.entree)
+            elif self.reconnaisseur.ajouter_reference(resultat.id, resultat.titre_affiche, reference):
+                self.catalogue.ajouter_genere(resultat.id, resultat.objet, resultat.entree)
+
+    def _titre_album(self, resultat):
+        """Un album de référence garde son titre (albums.json), même si l'IA ne l'a pas identifié."""
+        if resultat.id in self.albums:
+            resultat.titre = self.albums[resultat.id]
 
     # --- Pochettes inconnues -----------------------------------------------------------------
 
@@ -87,14 +105,29 @@ class Application:
         print(f"nouvelle pochette {id_pochette} : génération de son objet en arrière-plan")
         return id_pochette
 
+    def generer_album(self, id_album):
+        """Première génération de l'objet d'un album de référence, depuis son image de albums/."""
+        image = cv2.imread(str(RACINE / "albums" / self.fichiers_albums[id_album]))
+        if image is None or self.generateur.en_cours:
+            return False
+        self.generateur.lancer(id_album, cv2.resize(image, (600, 600), interpolation=cv2.INTER_AREA))
+        self.reconnaisseur.renommer(id_album, f"{self.albums[id_album]} (generation en cours...)")
+        print(f"{self.albums[id_album]} : composition de son objet par l'IA ({self.generateur.mode})")
+        return True
+
     def regenerer(self):
-        """Touche r : nouvelle version de l'objet de la pochette découverte visible."""
+        """Touche r : nouvelle version de l'objet de la pochette visible (découverte, ou album de
+        référence)."""
         if self.visible is None:
-            print("régénération : aucune pochette découverte à l'image (les 5 albums de référence "
-                  "ont des modèles faits à la main)")
+            print("régénération : aucune pochette à l'image")
+        elif self.visible in self.albums and self.generateur.lire(self.visible) is None:
+            self.echecs.discard(self.visible)
+            if not self.generer_album(self.visible):
+                print("régénération impossible : génération déjà en cours")
         elif self.generateur.regenerer(self.visible):
             infos = self.generateur.lire(self.visible) or {}
-            self.reconnaisseur.renommer(self.visible, f"{infos.get('titre', 'Pochette')} (nouvelle version...)")
+            titre = self.albums.get(self.visible, infos.get("titre", "Pochette"))
+            self.reconnaisseur.renommer(self.visible, f"{titre} (nouvelle version...)")
             print(f"{self.visible} : nouvelle version en cours ({self.generateur.mode})")
         else:
             print("régénération impossible : génération déjà en cours")
@@ -105,13 +138,21 @@ class Application:
         if r is None:
             print("une seule version pour cette pochette (touche r pour en générer une autre)")
             return
+        self._titre_album(r)
         self.reconnaisseur.renommer(r.id, r.titre_affiche)
         self.catalogue.ajouter_genere(r.id, r.objet, r.entree)
         print(f"{r.id} : {r.titre_affiche} -> {r.infos['composition']['nom']}")
 
     def _recevoir_generations(self):
         for r in self.generateur.termines():
+            self._titre_album(r)
             self.reconnaisseur.renommer(r.id, r.titre_affiche)
+            if r.id in self.albums and r.erreur and not r.regeneration:
+                # IA absente : l'album garde son modèle fait main, et rien n'est mis en cache.
+                self.echecs.add(r.id)
+                shutil.rmtree(self.generateur.dossier / r.id, ignore_errors=True)
+                print(f"{r.id} : IA indisponible ({r.erreur}), le modèle fait main reste")
+                continue
             if r.regeneration and r.erreur:
                 print(f"{r.id} : régénération en échec ({r.erreur}), l'ancienne version reste")
                 continue
@@ -129,8 +170,10 @@ class Application:
         if touche in (ord("q"), 27):
             return False
         if touche == ord("g"):
-            self.catalogue.ia = not self.catalogue.ia
-            print("modèles", "IA (cache/) quand ils existent" if self.catalogue.ia else "classiques")
+            etat = self.catalogue.changer_etat()
+            print("5 albums de référence :", {"composé": "objets composés par l'IA (comme les autres)",
+                                              "IA": "modèles TripoSR (cache/)",
+                                              "classique": "modèles faits main"}[etat])
         elif touche == ord("r"):
             self.regenerer()
         elif touche == ord("v"):
@@ -161,7 +204,13 @@ class Application:
         self._recevoir_generations()
         detections = self.reconnaisseur.reconnaitre(image)
         self.visible = next((d.id for d in detections if self.catalogue.source(d.id) == "composé"
-                             or d.id in self.generateur.en_cours), None)
+                             or d.id in self.generateur.en_cours or d.id in self.albums), None)
+        # Album de référence vu pour la première fois sans objet composé : on le compose (une
+        # fois ; l'ancien modèle reste affiché pendant ce temps).
+        for d in detections:
+            if (d.id in self.albums and d.id not in self.catalogue.generes and d.id not in self.echecs
+                    and self.catalogue.composes and self.generateur.lire(d.id) is None):
+                self.generer_album(d.id)
         poses = [estimer_pose(d, self.calib) for d in detections]
         if self.options["lissage"]:
             poses = [self.lisseur.lisser(d.id, pose, maintenant) if pose is not None else None
