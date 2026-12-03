@@ -57,6 +57,14 @@ def encoder_image(octets_jpeg):
     return base64.b64encode(octets_jpeg).decode("ascii")
 
 
+def incorporer(modele, textes, timeout=120.0):
+    """Plongements (« embeddings ») des textes : un vecteur par texte, tel que deux textes de
+    sens proche aient des vecteurs proches (cosinus élevé). Sert à chercher dans la
+    bibliothèque de modèles 3D (generation/bibliotheque.py). Renvoie une liste de listes."""
+    reponse = _requete("/api/embed", {"model": modele, "input": list(textes)}, timeout)
+    return reponse["embeddings"]
+
+
 def discuter(modele, consigne, images=(), schema=None, temperature=0.2, timeout=300.0, contexte=8192):
     """Envoie une consigne (et éventuellement des images JPEG) au modèle ; renvoie sa réponse.
 

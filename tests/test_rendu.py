@@ -162,7 +162,15 @@ def test_rendu_des_modeles(album):
     objet = Catalogue().objet(album)
     vue = compose(VUE_FACE, rotation([1, 0, 0], np.radians(-40)))
     pipeline = Pipeline(L, H, K)
+    pipeline.ombres = False
     fond = np.full((H, L, 3), 128, np.uint8)
     image = pipeline.rendre(fond, [Appel(objet, vue)])
     assert 0.005 * L * H < pipeline.stats["pixels"] < 0.5 * L * H
     assert (image != fond).any(axis=2).sum() <= pipeline.stats["pixels"]  # seuls les pixels rendus changent
+    # Avec les ombres : en plus de l'objet, des pixels de la pochette changent, et seulement
+    # en s'assombrissant.
+    pipeline.ombres = True
+    avec = pipeline.rendre(fond, [Appel(objet, vue)])
+    objet_ici = pipeline.tampons.triangle >= 0
+    ombre = (avec != fond).any(axis=2) & ~objet_ici
+    assert (avec[ombre] < fond[ombre]).all()

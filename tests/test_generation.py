@@ -178,7 +178,7 @@ def fausse_description(image):
 
 def test_generer_avec_ia_simulee():
     infos, erreur = generer(np.zeros((8, 8, 3), np.uint8), decrire_=fausse_description,
-                            composer_=lambda d, c: compo.valider(VOITURE), identifier_=lambda d, i: None)
+                            composer_=lambda d, c, **_: compo.valider(VOITURE), identifier_=lambda d, i: None)
     assert erreur == "" and infos["titre"] == "Artiste - Album"
     assert infos["description"] == "une voiture rouge" and infos["composition"]["nom"] == "voiture"
 

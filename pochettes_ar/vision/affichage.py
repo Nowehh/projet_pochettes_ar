@@ -72,7 +72,7 @@ def dessiner_axes(image, pose, K, longueur=0.5):
         cv2.putText(image, nom, (bout[0] + 6, bout[1] - 6), POLICE, 0.9, couleur, 2, cv2.LINE_AA)
 
 
-def dessiner_infos(image, stats, ips, calibration=None, rendu=None):
+def dessiner_infos(image, stats, ips, calibration=None, rendu=None, reglages=""):
     """Bandeau en haut : points ORB, appariements après ratio test, 3 meilleurs votes, images/s, K."""
     meilleurs = sorted(stats.get("votes", {}).items(), key=lambda kv: -kv[1])[:3]
     votes = "   ".join(f"{titre.split(' - ', 1)[-1]} : {v}" for titre, v in meilleurs)
@@ -85,6 +85,8 @@ def dessiner_infos(image, stats, ips, calibration=None, rendu=None):
         lignes.append(f"K {source} : f = {K[0, 0]:.0f} px, centre = ({K[0, 2]:.0f}, {K[1, 2]:.0f})")
     if rendu:
         lignes.append(f"rendu : {rendu['triangles']} triangles, {rendu['pixels']} pixels, {rendu['ms']:.1f} ms")
+    if reglages:
+        lignes.append(reglages)
     largeur = max(cv2.getTextSize(t, POLICE, 0.55, 1)[0][0] for t in lignes) + 20
     zone = image[:12 + 24 * len(lignes), :largeur]
     zone[:] = (zone * 0.35).astype(image.dtype)  # fond assombri, le texte reste lisible

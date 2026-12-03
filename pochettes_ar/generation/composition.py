@@ -16,6 +16,7 @@ from pochettes_ar.generation import ollama
 MODELES_TEXTE = ["qwen3:8b", "qwen2.5:7b", "llama3.1:8b"]
 
 FORMES = ("boite", "sphere", "cylindre", "cone")
+MODELE = "modele"  # pièce prise dans la bibliothèque de modèles existants (bibliotheque.py)
 ANIMATIONS = ("tourne", "flotte", "balance", "rebondit", "aucune")
 AXES = ("aucun", "x", "y", "z")
 MAX_PIECES = 16
@@ -148,9 +149,12 @@ def valider(composition):
     for p in composition.get("pieces", [])[:MAX_PIECES]:
         if not isinstance(p, dict):
             continue
-        forme = p.get("forme") if p.get("forme") in FORMES else "boite"
+        forme = p.get("forme") if p.get("forme") in FORMES + (MODELE,) else "boite"
+        modele = p.get("modele") if isinstance(p.get("modele"), str) else ""
+        if forme == MODELE and not modele:
+            forme = "boite"
         taille = _nombres(p.get("taille", []), 3, [1, 1, 1], mini=0.05, maxi=20)
-        pieces.append({
+        piece = {
             "forme": forme,
             "position": _nombres(p.get("position", []), 3, [0, 0, 0], mini=-20, maxi=20),
             "taille": taille,
@@ -158,25 +162,212 @@ def valider(composition):
             "couleur": p.get("couleur") if isinstance(p.get("couleur"), str) else "#cccccc",
             "brillance": _nombres([p.get("brillance")], 1, [0.3], mini=0, maxi=1)[0],
             "tourne_sur_soi": p.get("tourne_sur_soi") if p.get("tourne_sur_soi") in AXES else "aucun",
-        })
+        }
+        if forme == MODELE:
+            piece["modele"] = modele[:120]
+        pieces.append(piece)
     if not pieces:
         raise ValueError("aucune pièce utilisable")
     animation = composition.get("animation")
     plan = composition.get("plan", [])
-    return {
+    sortie = {
         "nom": str(composition.get("nom", "objet"))[:60],
         "plan": [str(x)[:60] for x in plan][:MAX_PIECES] if isinstance(plan, list) else [],
         "animation": animation if animation in ANIMATIONS else "tourne",
         "pieces": pieces,
     }
+    for cle in ("mode", "modele", "date"):  # informations de suivi, gardées telles quelles
+        if isinstance(composition.get(cle), str):
+            sortie[cle] = composition[cle]
+    return sortie
 
 
-def composer(description, couleurs=(), modele=None):
+def composer(description, couleurs=(), modele=None, temperature=0.4, objets=()):
     """Composition validée de l'objet décrit. Lève OllamaIndisponible ou ValueError en cas d'échec."""
     modele = modele or ollama.choisir(MODELES_TEXTE)
     if modele is None:
         raise ollama.OllamaIndisponible(f"aucun modèle de texte installé parmi {MODELES_TEXTE}")
     consigne = CONSIGNE.format(description=description, couleurs=", ".join(couleurs) or "libres")
-    composition = valider(ollama.discuter(modele, consigne, schema=SCHEMA, temperature=0.4))
-    composition["modele"] = modele
+    composition = valider(ollama.discuter(modele, consigne, schema=SCHEMA, temperature=temperature))
+    composition.update(modele=modele, mode="primitives")
+    return composition
+
+
+# --- Composition avec la bibliothèque de modèles existants ----------------------------------
+#
+# Deux appels au modèle de langage, avec une recherche entre les deux (« retrieval-augmented
+# generation ») :
+#   1. planifier : les parties du sujet, chacune avec des mots-clés en anglais ;
+#   2. chercher  : pour le sujet entier et pour chaque partie, les modèles les plus proches
+#                  dans la bibliothèque (bibliotheque.py) ;
+#   3. composer  : l'IA place un modèle de la liste quand il correspond vraiment, et ne
+#                  construit en formes simples que les pièces manquantes.
+
+CONSIGNE_PLAN = """Tu prépares un petit objet 3D de style jouet qui représente le sujet donné
+à la fin. Donne :
+- "nom" : le nom de l'objet, en français, en quelques mots ;
+- "sujet_anglais" : le sujet principal en 1 à 3 mots anglais (ex. "banana", "red sports car") ;
+- "parties" : 1 à 4 objets DISTINCTS qui composent la scène (le sujet lui-même d'abord), chacun
+  avec "partie" (français) et "anglais" (1 à 3 mots anglais, un nom d'objet entier qu'on
+  pourrait trouver dans une collection de modèles 3D : "guitar", "palm tree", "crown",
+  "woman"…). Des objets entiers, jamais leurs morceaux (pas "peel", "stem", "shadow").
+
+Sujet : « {description} »"""
+
+SCHEMA_PLAN = {
+    "type": "object",
+    "properties": {
+        "nom": {"type": "string"},
+        "sujet_anglais": {"type": "string"},
+        "parties": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"partie": {"type": "string"}, "anglais": {"type": "string"}},
+            "required": ["partie", "anglais"]}, "maxItems": 4},
+    },
+    "required": ["nom", "sujet_anglais", "parties"],
+}
+
+CONSIGNE_BIBLIOTHEQUE = """Tu construis un petit objet 3D de style jouet qui représente le sujet
+donné à la fin, en assemblant des pièces.
+
+Deux sortes de pièces :
+- "forme": "modele" : un modèle 3D déjà fait, pris dans la LISTE donnée à la fin (champ
+  "modele" = son identifiant exact). Utilise-le seulement s'il représente vraiment la
+  partie voulue (une banane pour une banane, pas un rocher pour une guitare). Le modèle
+  garde ses proportions : il est agrandi pour tenir dans la boîte "taille". La liste dit ce
+  qui a été cherché (« Pour … ») : refuse un modèle qui n'a que le nom en commun avec ce qui
+  est cherché (un zèbre pour un passage piéton « zebra crossing »).
+- "forme": "boite", "sphere", "cylindre" ou "cone" : une forme simple, pour les pièces
+  qu'aucun modèle de la liste ne représente (champ "modele" = "").
+Si un modèle de la liste représente le sujet entier, utilise-le, seul ou avec au plus 2 ou 3
+formes simples pour d'AUTRES éléments distincts de la pochette (un soleil, un socle, un
+nuage…). N'ajoute jamais de forme simple pour un morceau d'un modèle déjà placé (pas de tige
+sur une banane, pas de roue sur une voiture) : le modèle est déjà complet. Au plus 8 pièces.
+
+Formes simples : "boite" (pavé), "sphere", "cylindre" (axe vertical y), "cone" (axe
+vertical, pointe vers le haut).
+Repère : y vers le haut, sol en y = 0 ; x vers la droite ; z vers l'avant (vers le
+spectateur), les modèles regardent vers +z. L'objet tient dans un cube de 10 unités,
+centré en x = 0, z = 0. Pour chaque pièce : "position" = centre [x, y, z] ; "taille" =
+[largeur x, hauteur y, profondeur z] (respecte les proportions l×h×p données dans la liste
+pour un modèle) ; "rotation" = degrés [autour de x, autour de y, autour de z] ; "couleur" =
+"#rrggbb" (utilisée pour les formes simples, et pour les modèles sans couleurs propres) ;
+"brillance" de 0 (mat) à 1 (métal) ; "tourne_sur_soi" = "x", "y" ou "z" pour une pièce qui
+tourne sur elle-même, sinon "aucun".
+"animation" de l'objet entier : "tourne", "flotte", "balance", "rebondit" ou "aucune".
+
+Exemple, « une banane sur une assiette », avec dans la liste "nourriture/banana"
+(proportions 0.31 x 0.2 x 1) :
+{{"nom": "banane sur assiette", "plan": ["banane", "assiette"], "animation": "tourne", "pieces": [
+ {{"forme": "cylindre", "position": [0, 0.3, 0], "taille": [9, 0.6, 9], "rotation": [0, 0, 0], "couleur": "#f2f2f2", "brillance": 0.5, "tourne_sur_soi": "aucun", "modele": ""}},
+ {{"forme": "modele", "position": [0, 1.6, 0], "taille": [2.5, 1.6, 8], "rotation": [0, 30, 0], "couleur": "#f5d000", "brillance": 0.2, "tourne_sur_soi": "aucun", "modele": "nourriture/banana"}}]}}
+
+Sujet : « {description} »
+Couleurs de la pochette, à utiliser si elles conviennent : {couleurs}.
+Parties prévues : {parties}.
+LISTE des modèles disponibles (identifiant : nom, proportions l x h x p) :
+{liste}"""
+
+SCHEMA_BIBLIOTHEQUE = {
+    "type": "object",
+    "properties": {
+        "nom": {"type": "string"},
+        "plan": {"type": "array", "items": {"type": "string"}},
+        "animation": {"type": "string", "enum": list(ANIMATIONS)},
+        "pieces": {"type": "array", "items": {
+            "type": "object",
+            "properties": {**_PIECE["properties"],
+                           "forme": {"type": "string", "enum": list(FORMES) + [MODELE]},
+                           "modele": {"type": "string"}},
+            "required": _PIECE["required"] + ["modele"]}, "maxItems": 8},
+    },
+    "required": ["nom", "plan", "animation", "pieces"],
+}
+
+CANDIDATS_PAR_REQUETE = 3
+MAX_CANDIDATS = 18
+
+
+def planifier(description, modele):
+    """Étape 1 : nom, sujet et parties, avec des mots-clés anglais pour la recherche."""
+    plan = ollama.discuter(modele, CONSIGNE_PLAN.format(description=description), schema=SCHEMA_PLAN,
+                           temperature=0.2)
+    parties = [p for p in plan.get("parties", []) if isinstance(p, dict)][:8]
+    return {
+        "nom": str(plan.get("nom", ""))[:60],
+        "sujet_anglais": str(plan.get("sujet_anglais", ""))[:60],
+        "parties": [{"partie": str(p.get("partie", ""))[:40], "anglais": str(p.get("anglais", ""))[:40]}
+                    for p in parties],
+    }
+
+
+def candidats(plan, bibliotheque):
+    """Étape 2 : les modèles de la bibliothèque proches du sujet et de chaque partie.
+    Renvoie [(requête, [fiches])], sans doublon, au plus MAX_CANDIDATS fiches en tout."""
+    requetes = list(dict.fromkeys(r for r in [plan["sujet_anglais"]] + [p["anglais"] for p in plan["parties"]]
+                                  if r.strip()))
+    vus, groupes = set(), []
+    for requete in requetes:
+        fiches = [f for f in bibliotheque.chercher(requete, k=CANDIDATS_PAR_REQUETE) if f["id"] not in vus]
+        fiches = fiches[:max(MAX_CANDIDATS - len(vus), 0)]
+        vus.update(f["id"] for f in fiches)
+        if fiches:
+            groupes.append((requete, fiches))
+    return groupes
+
+
+def _liste(groupes):
+    """Candidats regroupés par requête : l'IA voit ce qui a été cherché et ce qui a été trouvé
+    (« zebra crossing » -> un zèbre : à refuser)."""
+    lignes = []
+    for requete, fiches in groupes:
+        lignes.append(f"Pour « {requete} » :")
+        for f in fiches:
+            l, h, p = f["dimensions"]
+            lignes.append(f'- "{f["id"]}" : {f["nom"]} ({f["theme"]}), proportions {l:.2g} x {h:.2g} x {p:.2g}')
+    return "\n".join(lignes)
+
+
+def composer_avec_bibliotheque(description, couleurs=(), bibliotheque=None, modele=None, temperature=0.4,
+                               objets=()):
+    """Composition qui pioche dans la bibliothèque ; sans bibliothèque (vide ou absente),
+    revient à la composition en formes simples. Lève OllamaIndisponible ou ValueError.
+
+    objets : objets visibles en anglais, donnés par l'IA de vision (description.py). Ils
+    servent directement de requêtes, sans l'appel de planification (~10 s de gagnées)."""
+    from pochettes_ar.generation.bibliotheque import Bibliotheque  # import tardif : fichiers lus à la demande
+
+    bibliotheque = bibliotheque if bibliotheque is not None else Bibliotheque()
+    if not len(bibliotheque):
+        return composer(description, couleurs, modele, temperature)
+    modele = modele or ollama.choisir(MODELES_TEXTE)
+    if modele is None:
+        raise ollama.OllamaIndisponible(f"aucun modèle de texte installé parmi {MODELES_TEXTE}")
+
+    if objets:
+        plan = {"nom": "", "sujet_anglais": objets[0],
+                "parties": [{"partie": o, "anglais": o} for o in objets]}
+    else:
+        plan = planifier(description, modele)
+    groupes = candidats(plan, bibliotheque)
+    trouves = [f for _, fiches in groupes for f in fiches]
+    if not trouves:
+        # Rien d'approchant dans la bibliothèque : la composition d'origine, tout en formes
+        # simples (sa consigne, avec plan et exemples, fait mieux dans ce cas).
+        composition = composer(description, couleurs, modele, temperature)
+        composition.update(recherche=plan, candidats=[])
+        return composition
+    parties = ", ".join(f"{p['partie']} ({p['anglais']})" for p in plan["parties"]) or "libres"
+    consigne = CONSIGNE_BIBLIOTHEQUE.format(description=description, couleurs=", ".join(couleurs) or "libres",
+                                            parties=parties, liste=_liste(groupes))
+    composition = valider(ollama.discuter(modele, consigne, schema=SCHEMA_BIBLIOTHEQUE, temperature=temperature))
+
+    # Un identifiant inventé, ou hors de la liste proposée, devient une boîte de même taille.
+    permis = {f["id"] for f in trouves}
+    for piece in composition["pieces"]:
+        if piece["forme"] == MODELE and piece.get("modele") not in permis:
+            piece["forme"] = "boite"
+            piece.pop("modele", None)
+    composition.update(modele=modele, mode="bibliotheque", recherche=plan,
+                       candidats=[f["id"] for f in trouves])
     return composition

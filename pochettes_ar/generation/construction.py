@@ -9,11 +9,18 @@ L'objet entier est ensuite ramené dans le repère du projet, quelle que soit l'
 par l'IA : centré sur la pochette, posé dessus (y min = 0), plus grande dimension = TAILLE.
 Les pièces qui tournent sur elles-mêmes (roues, disques…) deviennent des parties animées,
 avec leur pivot (centre de la pièce) et leur axe, comme les modèles faits à la main.
+
+Pièce « modele » : un modèle existant de la bibliothèque (bibliotheque.py), déjà centré et
+de plus grande dimension 1. Il garde ses proportions : il est agrandi uniformément pour
+tenir dans la boîte « taille » (M_piece = T · R · S(s, s, s), s = min(taille / dimensions)).
+Il garde aussi ses matériaux, sauf s'il n'a qu'un gris uniforme sans texture : il prend
+alors la couleur donnée par l'IA. Si la bibliothèque n'est pas installée, la pièce devient
+une boîte de même taille.
 """
 
 import numpy as np
 
-from pochettes_ar.generation.composition import couleur_rgb
+from pochettes_ar.generation.composition import MODELE, couleur_rgb
 from pochettes_ar.rendu.objet import ObjetRendu
 from pochettes_ar.rendu.transformations import compose, echelle, rotation, translation
 from pochettes_ar.scene.maillage import Materiau, Partie
@@ -43,11 +50,66 @@ def matrice_piece(piece, indice=0):
     return compose(translation(*piece["position"]), R, echelle(*(np.array(piece["taille"]) * marge))), R
 
 
-def construire(composition, taille=TAILLE):
-    """Composition validée -> (ObjetRendu, entrée d'animation façon modeles.json)."""
+_bibliotheque = None
+
+
+def bibliotheque_par_defaut():
+    global _bibliotheque
+    if _bibliotheque is None:
+        from pochettes_ar.generation.bibliotheque import Bibliotheque
+
+        _bibliotheque = Bibliotheque()
+    return _bibliotheque
+
+
+def _gris_uniforme(parties):
+    """Vrai si toutes les parties ont la même couleur grise et pas de texture (modèle dont les
+    couleurs n'ont pas été exportées) : on peut alors le teindre."""
+    kds = {tuple(round(c, 2) for c in p.materiau.kd) for p in parties}
+    return (len(kds) == 1 and not any(p.materiau.texture for p in parties)
+            and max(next(iter(kds))) - min(next(iter(kds))) < 0.05)
+
+
+def _pieces_modele(piece, i, bibliotheque):
+    """Parties d'une pièce « modele » placée, ou None si le modèle est introuvable."""
+    fiche = bibliotheque.par_id.get(piece.get("modele", ""))
+    if fiche is None:
+        return None
+    _, R = matrice_piece(piece, i)
+    marge = 1.0 + 0.004 * i
+    s = marge * min(np.array(piece["taille"]) / np.maximum(fiche["dimensions"], 1e-6))
+    M = compose(translation(*piece["position"]), R, echelle(s, s, s))
+    try:
+        parties = bibliotheque.parties(fiche["id"])
+    except (OSError, ValueError, IndexError) as erreur:  # fichier absent ou abîmé
+        print(f"modèle de bibliothèque illisible, remplacé par une boîte : {fiche['id']} ({erreur})")
+        return None
+    teindre = _gris_uniforme(parties)
+    sortie = []
+    for j, p in enumerate(parties):
+        m = p.materiau
+        m.nom = f"piece_{i}_{j}_{m.nom}"
+        if teindre:
+            m.kd = couleur_rgb(piece["couleur"])
+        sortie.append(Partie(f"piece_{i}_{j}", transformer(p.maillage, M), m))
+    return sortie
+
+
+def construire_parties(composition, taille=TAILLE, bibliotheque=None):
+    """Composition validée -> (liste de Partie, entrée d'animation façon modeles.json)."""
     parties, pivots_bruts = [], {}
     for i, piece in enumerate(composition["pieces"]):
         M, R = matrice_piece(piece, i)
+        if piece["forme"] == MODELE:
+            placees = _pieces_modele(piece, i, bibliotheque or bibliotheque_par_defaut())
+            if placees:
+                parties += placees
+                if piece["tourne_sur_soi"] in _AXES:
+                    axe = np.array(_AXES[piece["tourne_sur_soi"]], dtype=np.float64)
+                    for p in placees:
+                        pivots_bruts[p.nom] = (np.array(piece["position"], dtype=np.float64), axe)
+                continue
+            piece = {**piece, "forme": "boite"}  # bibliothèque absente : une boîte à la place
         maillage = transformer(_PRIMITIVES[piece["forme"]](), M)
         b = piece["brillance"]
         materiau = Materiau(f"piece_{i}", kd=couleur_rgb(piece["couleur"]),
@@ -76,4 +138,10 @@ def construire(composition, taille=TAILLE):
 
     entree = {"modele": "compose.json", "animation": composition["animation"], "pivots": pivots,
               "ombrage": "phong"}
+    return parties, entree
+
+
+def construire(composition, taille=TAILLE, bibliotheque=None):
+    """Composition validée -> (ObjetRendu, entrée d'animation façon modeles.json)."""
+    parties, entree = construire_parties(composition, taille, bibliotheque)
     return ObjetRendu.depuis_parties(parties), entree

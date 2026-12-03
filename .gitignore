@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# Bibliothèque de modèles 3D (CC0, ~110 Mo) : régénérée par uv run python -m outils.importer_bibliotheque
+bibliotheque/

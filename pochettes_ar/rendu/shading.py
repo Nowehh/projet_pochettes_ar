@@ -18,12 +18,19 @@ def normaliser(v):
     return v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-12)
 
 
-def blinn_phong(n, l, v, kd, ks, p, ambiante=0.3, intensite=1.0):
-    """Tous les vecteurs sont (n, 3) (ou (3,) pour l), dans le même repère ; p est (n,)."""
+def blinn_phong(n, l, v, kd, ks, p, ambiante=0.3, intensite=1.0, visibilite=None):
+    """Tous les vecteurs sont (n, 3) (ou (3,) pour l), dans le même repère ; p est (n,).
+
+    visibilite (n,) : part de la lumière qui atteint le point (0 : à l'ombre, voir ombres.py).
+    Elle ne multiplie que la lumière directe (diffus et reflet) : l'ambiante reste, sinon les
+    ombres seraient noires."""
     n_l = np.einsum("ij,ij->i", n, np.broadcast_to(l, n.shape))
     h = normaliser(l + v)
     n_h = np.maximum(np.einsum("ij,ij->i", n, h), 0.0)
     # Pas de reflet sur une face qui tourne le dos à la lumière.
     speculaire = np.where(n_l > 0, n_h ** p, 0.0)[:, None]
     diffus = np.maximum(n_l, 0.0)[:, None]
+    if visibilite is not None:
+        diffus = diffus * visibilite[:, None]
+        speculaire = speculaire * visibilite[:, None]
     return np.clip(ambiante * kd + intensite * (kd * diffus + ks * speculaire), 0.0, 1.0)

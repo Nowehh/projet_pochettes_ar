@@ -5,7 +5,7 @@ Entrée : la pochette redressée (vue de face, carrée). Sortie : ce qui est éc
 pour être modélisée ensuite avec des formes simples (étape 2, composition.py).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import cv2
 
@@ -16,7 +16,7 @@ from pochettes_ar.generation import ollama
 # avant de répondre (40 s au lieu de quelques secondes), même avec think = False.
 MODELES_VISION = ["qwen3-vl:8b-instruct", "qwen2.5vl:7b", "qwen3-vl:8b", "llava:7b"]
 
-CONSIGNE = """Tu regardes la pochette d'un album de musique. Réponds en JSON avec six champs :
+CONSIGNE = """Tu regardes la pochette d'un album de musique. Réponds en JSON avec sept champs :
 - "sujet" : en 3 à 8 mots, en français, le sujet principal représenté sur l'image : un objet,
   un animal, un personnage ou un élément concret, facile à reconstruire en 3D avec des formes
   simples (exemples : « une voiture blanche », « un bébé qui nage vers un billet », « un
@@ -28,7 +28,10 @@ CONSIGNE = """Tu regardes la pochette d'un album de musique. Réponds en JSON av
 - "reconnu_artiste" et "reconnu_album" : si tu reconnais cette pochette (un album connu, même
   sans texte écrit dessus), l'artiste et le titre de l'album. Si tu n'es pas sûr, "" pour
   les deux : une erreur est pire qu'une absence de réponse.
-- "couleurs" : les 3 couleurs dominantes, en hexadécimal ("#rrggbb")."""
+- "couleurs" : les 3 couleurs dominantes, en hexadécimal ("#rrggbb").
+- "objets_anglais" : 1 à 4 objets concrets DISTINCTS visibles sur l'image, en anglais, au singulier, 1 à 3
+  mots chacun, le principal d'abord (ex. ["banana"], ["prism", "rainbow"], ["woman", "car"]).
+  Des objets entiers, pas leurs morceaux (pas "peel", "stem", "shadow")."""
 
 SCHEMA = {
     "type": "object",
@@ -39,8 +42,10 @@ SCHEMA = {
         "reconnu_artiste": {"type": "string"},
         "reconnu_album": {"type": "string"},
         "couleurs": {"type": "array", "items": {"type": "string"}},
+        "objets_anglais": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
     },
-    "required": ["sujet", "texte_artiste", "texte_album", "reconnu_artiste", "reconnu_album", "couleurs"],
+    "required": ["sujet", "texte_artiste", "texte_album", "reconnu_artiste", "reconnu_album", "couleurs",
+                 "objets_anglais"],
 }
 
 
@@ -54,6 +59,8 @@ class Description:
     # Album que l'IA pense reconnaître, même sans texte (à vérifier : voir identification.py).
     reconnu_artiste: str = ""
     reconnu_album: str = ""
+    # Objets visibles, en anglais : requêtes pour la bibliothèque de modèles (bibliotheque.py).
+    objets: list = field(default_factory=list)
 
     @property
     def titre(self):
@@ -80,4 +87,5 @@ def decrire(image_bgr, modele=None, taille=512):
         modele=modele,
         reconnu_artiste=str(reponse.get("reconnu_artiste", "")).strip(),
         reconnu_album=str(reponse.get("reconnu_album", "")).strip(),
+        objets=[str(o).strip()[:40] for o in reponse.get("objets_anglais", []) if str(o).strip()][:4],
     )

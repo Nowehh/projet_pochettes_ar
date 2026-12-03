@@ -16,7 +16,11 @@ Lancement :
 Touches : q ou Échap pour quitter ; i : statistiques ; a : axes X, Y, Z ; c : contour et titre ;
 m : modèle 3D (affiché / masqué) ; l : lissage de la pose ; p : pause de l'animation ;
 g : modèles générés par IA (cache/) ou modèles classiques (modeles/) ;
-d : découverte automatique des pochettes inconnues ; n : capturer la pochette du cadre guide.
+d : découverte automatique des pochettes inconnues ; n : capturer la pochette du cadre guide ;
+o : ombres portées (cartes d'ombre) ou rendu d'origine ;
+r : régénérer l'objet de la pochette découverte visible (nouvelle version) ;
+v : version suivante de son objet (le choix est enregistré) ;
+b : composition des prochains objets avec la bibliothèque de modèles, ou en formes simples.
 """
 
 import argparse
@@ -55,14 +59,15 @@ class Application:
         self.generateur = Generateur(RACINE / "cache")
         self.calib = self.pipeline = None
         self.options = {"infos": True, "axes": False, "contour": True, "modele": True,
-                        "lissage": True, "pause": False, "decouverte": True}
+                        "lissage": True, "pause": False, "decouverte": True, "ombres": True}
         self.horloge = time.perf_counter()  # instant réel de la dernière image
         self.t_animation = 0.0  # temps de l'animation (s'arrête en pause)
         self.candidat = None  # quadrilatère inconnu en cours d'observation (affichage)
+        self.visible = None  # pochette découverte visible à l'image précédente (touches r, v)
 
         # Pochettes découvertes lors des lancements précédents : reconnues et animées sans IA.
         for resultat, reference in self.generateur.charger_cache():
-            if self.reconnaisseur.ajouter_reference(resultat.id, resultat.titre, reference):
+            if self.reconnaisseur.ajouter_reference(resultat.id, resultat.titre_affiche, reference):
                 self.catalogue.ajouter_genere(resultat.id, resultat.objet, resultat.entree)
 
     # --- Pochettes inconnues -----------------------------------------------------------------
@@ -82,15 +87,64 @@ class Application:
         print(f"nouvelle pochette {id_pochette} : génération de son objet en arrière-plan")
         return id_pochette
 
+    def regenerer(self):
+        """Touche r : nouvelle version de l'objet de la pochette découverte visible."""
+        if self.visible is None:
+            print("régénération : aucune pochette découverte à l'image (les 5 albums de référence "
+                  "ont des modèles faits à la main)")
+        elif self.generateur.regenerer(self.visible):
+            infos = self.generateur.lire(self.visible) or {}
+            self.reconnaisseur.renommer(self.visible, f"{infos.get('titre', 'Pochette')} (nouvelle version...)")
+            print(f"{self.visible} : nouvelle version en cours ({self.generateur.mode})")
+        else:
+            print("régénération impossible : génération déjà en cours")
+
+    def changer_version(self, pas=1):
+        """Touche v : version suivante de l'objet de la pochette découverte visible."""
+        r = self.generateur.changer_version(self.visible, pas) if self.visible else None
+        if r is None:
+            print("une seule version pour cette pochette (touche r pour en générer une autre)")
+            return
+        self.reconnaisseur.renommer(r.id, r.titre_affiche)
+        self.catalogue.ajouter_genere(r.id, r.objet, r.entree)
+        print(f"{r.id} : {r.titre_affiche} -> {r.infos['composition']['nom']}")
+
     def _recevoir_generations(self):
         for r in self.generateur.termines():
-            self.reconnaisseur.renommer(r.id, r.titre)
+            self.reconnaisseur.renommer(r.id, r.titre_affiche)
+            if r.regeneration and r.erreur:
+                print(f"{r.id} : régénération en échec ({r.erreur}), l'ancienne version reste")
+                continue
             self.catalogue.ajouter_genere(r.id, r.objet, r.entree)
             if r.erreur:
                 print(f"{r.id} : IA indisponible ou en échec ({r.erreur}) -> objet de repli")
             else:
                 print(f"{r.id} : {r.titre} -> « {r.infos.get('description')} » -> "
                       f"{r.infos['composition']['nom']} ({len(r.infos['composition']['pieces'])} pièces)")
+
+    # --- Clavier ------------------------------------------------------------------------------
+
+    def touche(self, touche, brute, instant):
+        """Réagit à une touche ; renvoie False pour quitter. brute : image sans annotations."""
+        if touche in (ord("q"), 27):
+            return False
+        if touche == ord("g"):
+            self.catalogue.ia = not self.catalogue.ia
+            print("modèles", "IA (cache/) quand ils existent" if self.catalogue.ia else "classiques")
+        elif touche == ord("r"):
+            self.regenerer()
+        elif touche == ord("v"):
+            self.changer_version()
+        elif touche == ord("b"):
+            print("composition des prochains objets :", self.generateur.changer_mode())
+        elif touche == ord("n"):
+            if self.acquerir(brute, cadre_guide(brute.shape), instant) is None:
+                print("capture refusée : pochette déjà connue, ou pas assez de texture")
+        for lettre, option in (("i", "infos"), ("a", "axes"), ("c", "contour"), ("m", "modele"),
+                               ("l", "lissage"), ("p", "pause"), ("d", "decouverte"), ("o", "ombres")):
+            if touche == ord(lettre):
+                self.options[option] = not self.options[option]
+        return True
 
     # --- Une image ------------------------------------------------------------------------------
 
@@ -106,6 +160,8 @@ class Application:
 
         self._recevoir_generations()
         detections = self.reconnaisseur.reconnaitre(image)
+        self.visible = next((d.id for d in detections if self.catalogue.source(d.id) == "composé"
+                             or d.id in self.generateur.en_cours), None)
         poses = [estimer_pose(d, self.calib) for d in detections]
         if self.options["lissage"]:
             poses = [self.lisseur.lisser(d.id, pose, maintenant) if pose is not None else None
@@ -127,6 +183,7 @@ class Application:
                 if pose is not None and objet is not None:
                     etat = animer(self.catalogue.entree(d.id), objet, self.t_animation)
                     appels.append(Appel(objet, pose.matrice(), **etat))
+            self.pipeline.ombres = self.options["ombres"]
             image = self.pipeline.rendre(image, appels)
 
         # Annotations 2D de contrôle, par-dessus le rendu.
@@ -140,8 +197,10 @@ class Application:
         elif not detections:
             dessiner_guide(image, cadre_guide(image.shape))
         if self.options["infos"]:
+            reglages = (f"ombres : {'oui' if self.options['ombres'] else 'non'} (o)   "
+                        f"composition : {self.generateur.mode} (b)   r : regenerer   v : version")
             dessiner_infos(image, self.reconnaisseur.stats, ips, self.calib,
-                           self.pipeline.stats if self.options["modele"] else None)
+                           self.pipeline.stats if self.options["modele"] else None, reglages)
         return image
 
 
@@ -161,6 +220,12 @@ def main():
     else:
         print("IA locale indisponible (Ollama arrêté ou modèles absents) : "
               "les pochettes inconnues recevront l'objet de repli (platine vinyle)")
+    from pochettes_ar.generation.construction import bibliotheque_par_defaut
+
+    taille = len(bibliotheque_par_defaut())
+    print(f"bibliothèque de modèles : {taille} modèles ; composition des objets : {app.generateur.mode} (touche b)"
+          if taille else "bibliothèque de modèles absente (uv run python -m outils.importer_bibliotheque) : "
+                         "objets en formes simples")
 
     if args.image:
         image = cv2.imread(args.image)
@@ -171,10 +236,14 @@ def main():
             coins = trouver_quadrilatere(image)
             app.acquerir(image, coins if coins is not None else cadre_guide(image.shape))
         app.options["decouverte"] = False
-        while True:
-            cv2.imshow(FENETRE, app.traiter(image.copy()))
-            if (cv2.waitKey(30) & 0xFF) in (ord("q"), 27):
-                break
+        try:
+            while True:
+                cv2.imshow(FENETRE, app.traiter(image.copy()))
+                if not app.touche(cv2.waitKey(30) & 0xFF, image, time.perf_counter()):
+                    break
+        finally:
+            app.generateur.arreter()
+            cv2.destroyAllWindows()
         return
 
     camera = ouvrir_camera(args.camera)
@@ -191,19 +260,8 @@ def main():
             ips = 0.9 * ips + 0.1 / max(maintenant - precedent, 1e-6)  # moyenne glissante
             precedent = maintenant
 
-            touche = cv2.waitKey(1) & 0xFF
-            if touche in (ord("q"), 27):
+            if not app.touche(cv2.waitKey(1) & 0xFF, brute, maintenant):
                 break
-            if touche == ord("g"):
-                app.catalogue.ia = not app.catalogue.ia
-                print("modèles", "IA (cache/) quand ils existent" if app.catalogue.ia else "classiques")
-            if touche == ord("n"):
-                if app.acquerir(brute, cadre_guide(brute.shape), maintenant) is None:
-                    print("capture refusée : pochette déjà connue, ou pas assez de texture")
-            for lettre, option in (("i", "infos"), ("a", "axes"), ("c", "contour"), ("m", "modele"),
-                                   ("l", "lissage"), ("p", "pause"), ("d", "decouverte")):
-                if touche == ord(lettre):
-                    app.options[option] = not app.options[option]
     finally:
         camera.release()
         app.generateur.arreter()

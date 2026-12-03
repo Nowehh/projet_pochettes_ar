@@ -19,9 +19,9 @@ def transformer(m, matrice):
     lin = matrice[:3, :3]
     sommets = m.sommets @ lin.T + matrice[:3, 3]
     normales = m.normales @ np.linalg.inv(lin)  # = (inv(lin).T @ n.T).T
-    normales /= np.linalg.norm(normales, axis=1, keepdims=True)
+    normales /= np.maximum(np.linalg.norm(normales, axis=1, keepdims=True), 1e-12)
     triangles = m.triangles if np.linalg.det(lin) > 0 else m.triangles[:, ::-1]
-    return Maillage(sommets, normales, m.uv.copy(), triangles)
+    return Maillage(sommets, normales, m.uv.copy(), triangles, m.couleurs.copy())
 
 
 # --- Primitives -----------------------------------------------------------------------

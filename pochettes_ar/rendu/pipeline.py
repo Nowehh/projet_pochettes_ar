@@ -12,6 +12,11 @@ Pour chaque image :
             4. shading différé : pour chaque pixel couvert, interpolation des attributs du
                triangle visible (position, normale, UV), texture, éclairage Blinn-Phong ;
             5. composition par-dessus l'image webcam.
+
+Ombres portées (ombres.py, désactivables : Pipeline.ombres = False) : avant l'étape 3, une
+passe de plus rasterise chaque objet depuis la lumière (carte d'ombre) ; à l'étape 4, la
+lumière directe d'un pixel est multipliée par sa visibilité depuis la lumière ; à l'étape 5,
+la pochette (image webcam) est assombrie là où l'objet lui fait de l'ombre.
 """
 
 import time
@@ -21,6 +26,7 @@ import numpy as np
 
 from pochettes_ar.rendu import camera
 from pochettes_ar.rendu.compositing import composer
+from pochettes_ar.rendu.ombres import FORCE_OMBRE, calculer_carte, pixels_pochette_ombre
 from pochettes_ar.rendu.rasterisation import rasteriser
 from pochettes_ar.rendu.shading import blinn_phong, normaliser
 from pochettes_ar.rendu.textures import echantillonner_bilineaire
@@ -33,6 +39,10 @@ PRES, LOIN = 0.05, 100.0
 # Lumière directionnelle fixée à la pochette (comme une lampe au-dessus de la table) :
 # direction VERS la lumière, dans le repère pochette (Y sort de la pochette).
 DIRECTION_LUMIERE = normaliser(np.array([0.4, 1.0, 0.6]))
+# Avec les ombres : la lumière d'origine vient de l'avant (côté spectateur), l'ombre tomberait
+# derrière l'objet, cachée par lui. Une lumière plutôt de côté (droite) la rend visible, à
+# gauche de l'objet. Sans ombres, on garde la lumière d'origine : le rendu est inchangé.
+DIRECTION_LUMIERE_OMBRES = normaliser(np.array([0.75, 1.0, 0.3]))
 
 
 @dataclass
@@ -64,6 +74,7 @@ class _Prepare:
     pos_camera: np.ndarray  # (V, 3) sommets dans le repère caméra
     normales_camera: np.ndarray  # (V, 3)
     uv: np.ndarray  # (V, 2) coordonnées de texture (décalées si la texture défile)
+    carte: object = None  # CarteOmbre de l'objet, ou None (ombres désactivées)
 
 
 class Pipeline:
@@ -72,18 +83,26 @@ class Pipeline:
         self.projection = camera.matrice_projection(K, largeur, hauteur, PRES, LOIN)
         self.viewport = camera.matrice_viewport(largeur, hauteur)
         self.tampons = Tampons(largeur, hauteur)
+        self.K_inv = np.linalg.inv(K)
+        self.ombres = True  # ombres portées (cartes d'ombre) ; False : rendu sans ombres (d'origine)
+        self._tampons_lumiere = []  # un z-buffer de lumière réutilisé par appel
         self.stats = {}
         # Premier appel : Numba compile (ou recharge du cache) le rasteriseur maintenant,
         # plutôt qu'au milieu de la première image.
         rasteriser(Tampons(4, 4), np.zeros((1, 3, 2)), np.zeros((1, 3)), np.ones((1, 3)))
+
+    @property
+    def lumiere(self):
+        """Direction vers la lumière, dans le repère de la pochette."""
+        return DIRECTION_LUMIERE_OMBRES if self.ombres else DIRECTION_LUMIERE
 
     def rendre(self, fond, appels):
         """Renvoie fond (BGR uint8) avec les objets rendus par-dessus."""
         debut = time.perf_counter()
         self.tampons.effacer()
         prepares, total = [], 0
-        for appel in appels:
-            prepare = self._sommets_et_rasterisation(appel, total)
+        for k, appel in enumerate(appels):
+            prepare = self._sommets_et_rasterisation(appel, total, k)
             total += len(prepare.triangles)
             prepares.append(prepare)
         image, nb_pixels = self._shading_et_composition(fond, prepares)
@@ -92,7 +111,7 @@ class Pipeline:
 
     # --- Étapes 1 à 3 -------------------------------------------------------------------
 
-    def _sommets_et_rasterisation(self, appel, id_depart):
+    def _sommets_et_rasterisation(self, appel, id_depart, k=0):
         objet = appel.objet
         sommets = objet.sommets if appel.sommets is None else appel.sommets
         normales = objet.normales if appel.normales is None else appel.normales
@@ -104,6 +123,16 @@ class Pipeline:
         mv_sommet = mv[objet.partie_sommet]  # (V, 4, 4) la matrice de la partie de chaque sommet
         pos_camera = np.einsum("vij,vj->vi", mv_sommet[:, :3, :3], sommets) + mv_sommet[:, :3, 3]
         normales_camera = normaliser(np.einsum("vij,vj->vi", matrice_normales(mv)[objet.partie_sommet], normales))
+
+        # Passe de la lumière (ombres.py) : l'objet animé, dans le repère de la pochette.
+        carte = None
+        if self.ombres:
+            m_sommet = modeles[objet.partie_sommet]
+            pos_pochette = np.einsum("vij,vj->vi", m_sommet[:, :3, :3], sommets) + m_sommet[:, :3, 3]
+            while len(self._tampons_lumiere) <= k:
+                self._tampons_lumiere.append(None)
+            carte, self._tampons_lumiere[k] = calculer_carte(pos_pochette, objet.triangles, self.lumiere,
+                                                             self._tampons_lumiere[k])
         # Projection : coordonnées de clip (x, y, z, w) = P (X, Y, Z, 1), avec w = Z.
         clip = np.concatenate([pos_camera, np.ones((len(pos_camera), 1))], axis=1) @ self.projection.T
 
@@ -136,7 +165,8 @@ class Pipeline:
         # la surface (elle est répétée au-delà de [0, 1], voir textures.py).
         decalages = np.array([appel.decalages_uv.get(nom, (0.0, 0.0)) for nom in objet.noms_parties], dtype=np.float64)
         uv = objet.uv + decalages[objet.partie_sommet]
-        return _Prepare(appel, id_depart, tri[garde], objet.materiau_triangle[garde], pos_camera, normales_camera, uv)
+        return _Prepare(appel, id_depart, tri[garde], objet.materiau_triangle[garde], pos_camera, normales_camera, uv,
+                        carte)
 
     # --- Étapes 4 et 5 ------------------------------------------------------------------
 
@@ -182,9 +212,28 @@ class Pipeline:
             # 4c. Éclairage, calculé dans le repère caméra : l'œil est à l'origine, donc la
             #     direction vers l'œil est -position. La lumière, fixée à la pochette, est
             #     tournée par la pose.
-            vers_lumiere = p.appel.vue[:3, :3] @ DIRECTION_LUMIERE
+            vers_lumiere = p.appel.vue[:3, :3] @ self.lumiere
             vers_oeil = normaliser(-position)
-            couleurs[ici] = blinn_phong(normale, vers_lumiere, vers_oeil, kd, objet.ks[mat], objet.ns[mat])
+            visibilite = None
+            if p.carte is not None:
+                # Ombre : le point et sa normale, ramenés dans le repère de la pochette (celui
+                # de la carte d'ombre) par l'inverse de la pose : Rᵀ (P - t).
+                R, tv = p.appel.vue[:3, :3], p.appel.vue[:3, 3]
+                visibilite = p.carte.visibilite((position - tv) @ R, normale @ R)
+            couleurs[ici] = blinn_phong(normale, vers_lumiere, vers_oeil, kd, objet.ks[mat], objet.ns[mat],
+                                        visibilite=visibilite)
 
-        # 5. Composition sur l'image webcam.
+        # 5. Composition sur l'image webcam, assombrie d'abord là où les objets font de
+        #    l'ombre sur leur pochette.
+        if any(p.carte is not None for p in prepares):
+            fond = fond.copy()
+            libres = self.tampons.triangle < 0
+            for p in prepares:
+                if p.carte is None:
+                    continue
+                ombre = pixels_pochette_ombre(p.carte, p.appel.vue, self.K_inv, self.largeur, self.hauteur, libres)
+                if ombre is not None:
+                    oy, ox, vis = ombre
+                    facteur = 1.0 - FORCE_OMBRE * (1.0 - vis)
+                    fond[oy, ox] = (fond[oy, ox] * facteur[:, None] + 0.5).astype(np.uint8)
         return composer(fond, ys, xs, couleurs), len(ys)
