@@ -38,6 +38,8 @@ PLONGEMENTS = {
     "nomic-embed-text": ("search_query: ", "search_document: ", 0.62),
 }
 
+# Nombres et quantités : « four men » cherche « man ».
+_QUANTITES = {"two", "three", "four", "five", "six", "several", "many", "some", "few", "group", "pair", "couple"}
 _MOTS_VIDES = {"a", "an", "the", "of", "with", "and", "on", "in", "for", "to", "small", "big", "large"}
 
 
@@ -45,11 +47,35 @@ def texte_fiche(fiche):
     return f"{fiche['nom']}, {fiche['theme']}"
 
 
+# Pluriels irréguliers anglais fréquents dans les descriptions de pochettes.
+_IRREGULIERS = {"men": "man", "women": "woman", "people": "man", "persons": "man", "person": "man",
+                "children": "child", "mice": "mouse", "geese": "goose", "teeth": "tooth", "feet": "foot",
+                "knives": "knife", "leaves": "leaf", "wolves": "wolf", "loaves": "loaf"}
+
+
+def singulier(mot):
+    """Singulier approximatif d'un mot anglais (« trees » -> « tree », « men » -> « man »)."""
+    if mot in _IRREGULIERS:
+        return _IRREGULIERS[mot]
+    if len(mot) > 4 and mot.endswith("ies"):
+        return mot[:-3] + "y"  # berries -> berry
+    if len(mot) > 4 and mot.endswith(("ches", "shes", "xes", "sses")):
+        return mot[:-2]  # boxes -> box, glasses -> glass
+    if len(mot) > 3 and mot.endswith("s") and not mot.endswith(("ss", "us", "is")):
+        return mot[:-1]
+    return mot
+
+
+def normaliser_requete(requete):
+    """Requête en minuscules, chaque mot au singulier. Les plongements rapprochent mal un
+    pluriel de la fiche au singulier (« men » ne trouve pas « male standing », « man » oui) :
+    l'IA de vision écrit parfois des pluriels malgré la consigne."""
+    return " ".join(singulier(m) for m in re.findall(r"[a-z]+", requete.lower()) if m not in _QUANTITES)
+
+
 def _mots(texte):
-    """Mots en minuscules, au singulier approximatif (« trees » -> « tree »)."""
-    mots = re.findall(r"[a-z]+", texte.lower())
-    return {m[:-1] if len(m) > 3 and m.endswith("s") and not m.endswith("ss") else m
-            for m in mots if m not in _MOTS_VIDES}
+    """Mots en minuscules, au singulier approximatif, sans les mots vides."""
+    return {singulier(m) for m in re.findall(r"[a-z]+", texte.lower()) if m not in _MOTS_VIDES}
 
 
 class Bibliotheque:
@@ -97,7 +123,8 @@ class Bibliotheque:
         nom en commun."""
         if seuil is None:
             seuil = PLONGEMENTS.get(self.modele_plongement, ("", "", 0.5))[2]
-        if not self.fiches or not requete.strip():
+        requete = normaliser_requete(requete)
+        if not self.fiches or not requete:
             return []
         mots = self._scores_mots(requete)
         sens = self._scores_sens(requete)

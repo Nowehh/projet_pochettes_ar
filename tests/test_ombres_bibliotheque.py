@@ -10,11 +10,11 @@ import pytest
 
 from pochettes_ar.generation import composition as compo
 from pochettes_ar.generation import ollama
-from pochettes_ar.generation.bibliotheque import Bibliotheque
+from pochettes_ar.generation.bibliotheque import Bibliotheque, normaliser_requete
 from pochettes_ar.generation.construction import construire
 from pochettes_ar.generation.generateur import Generateur
 from pochettes_ar.rendu.objet import ObjetRendu
-from pochettes_ar.rendu.ombres import calculer_carte
+from pochettes_ar.rendu.ombres import calculer_carte, pixels_pochette_ombre
 from pochettes_ar.rendu.pipeline import DIRECTION_LUMIERE_OMBRES, Appel, Pipeline
 from pochettes_ar.rendu.transformations import compose, echelle, rotation, translation
 from pochettes_ar.scene.maillage import Materiau, Partie, charger_obj, ecrire_obj
@@ -70,6 +70,23 @@ def test_pochette_assombrie_sous_l_objet():
     assert not ((sans < fond).all(axis=2) & hors_objet).any()
 
 
+def test_receveur_compile_egal_au_calcul_numpy():
+    """La boucle Numba du receveur (pixels_pochette_ombre) refait, pixel par pixel, le calcul
+    vectorisé : intersection rayon-plan, puis CarteOmbre.visibilite. Mêmes pixels, même valeur."""
+    sommets, triangles = plateau_flottant()
+    carte, _ = calculer_carte(sommets, triangles, DIRECTION_LUMIERE_OMBRES)
+    vue = compose(VUE_FACE, rotation([1, 0, 0], np.radians(-50)))
+    K_inv = np.linalg.inv(K)
+    ys, xs, vis = pixels_pochette_ombre(carte, vue, K_inv, L, H, np.ones((H, L), bool))
+    assert len(ys) > 50 and (vis < 1).all()
+    R, c = vue[:3, :3], vue[:3, 3]
+    d = np.stack([xs, ys, np.ones_like(xs)], axis=1) @ K_inv.T
+    t = (c @ R[:, 1]) / (d @ R[:, 1])
+    points = (t[:, None] * d - c) @ R
+    points[:, 1] = 0.0
+    np.testing.assert_allclose(vis, carte.visibilite(points))
+
+
 # --- Bibliothèque de modèles -----------------------------------------------------------------
 
 
@@ -96,6 +113,14 @@ def test_recherche_par_les_mots(petite_bibliotheque):
     assert b.chercher("guitar") == []  # rien d'approchant : pas de faux ami
     # Nom composé : seul le dernier mot compte (« banana boat » est un bateau, pas une banane).
     assert b.chercher("banana boat") == [] and b.chercher("yellow banana")[0]["id"] == "nourriture/banana"
+    assert [f["id"] for f in b.chercher("two Bananas")] == ["nourriture/banana"]  # nombre, majuscule
+
+
+def test_requete_au_singulier():
+    # L'IA de vision écrit parfois des pluriels : « men » ne trouvait pas « male standing ».
+    assert normaliser_requete("four men") == "man" and normaliser_requete("Women") == "woman"
+    assert normaliser_requete("berries boxes glasses trees") == "berry box glass tree"
+    assert normaliser_requete("cactus bus") == "cactus bus"
 
 
 def test_construction_avec_un_modele(petite_bibliotheque):

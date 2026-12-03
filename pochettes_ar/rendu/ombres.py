@@ -33,6 +33,7 @@ teste dans la carte, et on assombrit l'image webcam s'il est à l'ombre.
 from dataclasses import dataclass
 
 import numpy as np
+from numba import njit
 
 from pochettes_ar.rendu.rasterisation import rasteriser
 from pochettes_ar.rendu.shading import normaliser
@@ -122,8 +123,8 @@ def calculer_carte(sommets, triangles, direction, tampons=None, taille=TAILLE_CA
 
 
 def pixels_pochette_ombre(carte, vue, K_inv, largeur, hauteur, libres):
-    """Receveur d'ombre : pixels (ys, xs) de la pochette où l'objet peut projeter une ombre,
-    et leur visibilité. libres (hauteur, largeur) : pixels non couverts par un objet."""
+    """Receveur d'ombre : pixels (ys, xs) de la pochette à l'ombre (visibilité < 1), et leur
+    visibilité. libres (hauteur, largeur) : pixels non couverts par un objet."""
     R, c = vue[:3, :3], vue[:3, 3]
     # 1. Zone utile du plan : les 4 coins de la zone occupée de la carte, suivis le long de la
     #    lumière jusqu'au plan y = 0, puis bornés à la pochette.
@@ -148,17 +149,62 @@ def pixels_pochette_ombre(carte, vue, K_inv, largeur, hauteur, libres):
     ya, yb = int(max(np.floor(px[:, 1].min()), 0)), int(min(np.ceil(px[:, 1].max()), hauteur - 1))
     if xa > xb or ya > yb:
         return None
-    ys, xs = np.mgrid[ya:yb + 1, xa:xb + 1]
-    ys, xs = ys.ravel(), xs.ravel()
-    garde = libres[ys, xs]
-    ys, xs = ys[garde], xs[garde]
-    # 3. Intersection rayon-plan (M&S 4.4) : le rayon de l'œil r(t) = t K⁻¹ (x, y, 1) coupe le
-    #    plan de la pochette (normale n = 2e colonne de R, passant par c) en t = n·c / n·d.
-    d = np.stack([xs, ys, np.ones_like(xs)], axis=1).astype(np.float64) @ K_inv.T
-    n = R[:, 1]
-    t = (c @ n) / (d @ n)
-    points = (t[:, None] * d - c) @ R  # retour dans le repère pochette : Rᵀ (P - c)
-    sur = (t > 0) & (np.abs(points[:, 0]) <= DEMI_POCHETTE) & (np.abs(points[:, 2]) <= DEMI_POCHETTE)
-    ys, xs, points = ys[sur], xs[sur], points[sur]
-    points[:, 1] = 0.0
-    return ys, xs, carte.visibilite(points)
+    # 3. Pour chaque pixel libre du rectangle : point de la pochette vu par ce pixel, puis test
+    #    dans la carte. Ces pixels peuvent être des centaines de milliers (pochette vue de près) :
+    #    la boucle est compilée par Numba, comme celle du rasteriseur.
+    n = carte.profondeur.shape[0]
+    biais = 2.0 * carte.texel * 2.0 / (carte.d_max - carte.d_min)
+    taille = (yb - ya + 1) * (xb - xa + 1)
+    ys, xs, vis = np.empty(taille, np.int64), np.empty(taille, np.int64), np.empty(taille)
+    k = _recevoir(carte.profondeur.ravel(), n, carte.base, carte.origine, carte.texel, carte.d_min,
+                  carte.d_max, biais, np.ascontiguousarray(K_inv), np.ascontiguousarray(R), c,
+                  xa, xb, ya, yb, libres, ys, xs, vis)
+    return ys[:k], xs[:k], vis[:k]
+
+
+@njit(cache=True)
+def _recevoir(carte, n, base, origine, texel, d_min, d_max, biais, K_inv, R, c, xa, xb, ya, yb, libres,
+              ys, xs, vis):
+    """Pixels de la pochette à l'ombre (au moins en partie) : remplit ys, xs, vis et renvoie leur
+    nombre. Mêmes calculs que CarteOmbre.projeter et CarteOmbre.visibilite, pixel par pixel."""
+    # Normale du plan de la pochette dans le repère caméra (2e colonne de R), et n·c.
+    nx, ny, nz = R[0, 1], R[1, 1], R[2, 1]
+    n_c = nx * c[0] + ny * c[1] + nz * c[2]
+    k = 0
+    for y in range(ya, yb + 1):
+        for x in range(xa, xb + 1):
+            if not libres[y, x]:
+                continue
+            # Intersection rayon-plan (M&S 4.4) : le rayon de l'œil r(t) = t d, d = K⁻¹ (x, y, 1),
+            # coupe le plan de la pochette (normale n, passant par c) en t = n·c / n·d.
+            dx = K_inv[0, 0] * x + K_inv[0, 1] * y + K_inv[0, 2]
+            dy = K_inv[1, 0] * x + K_inv[1, 1] * y + K_inv[1, 2]
+            dz = K_inv[2, 0] * x + K_inv[2, 1] * y + K_inv[2, 2]
+            n_d = nx * dx + ny * dy + nz * dz
+            if abs(n_d) < 1e-12:
+                continue
+            t = n_c / n_d
+            if t <= 0:
+                continue
+            # Retour dans le repère de la pochette : Rᵀ (P - c), sur le plan y = 0.
+            px, py, pz = t * dx - c[0], t * dy - c[1], t * dz - c[2]
+            qx = R[0, 0] * px + R[1, 0] * py + R[2, 0] * pz
+            qz = R[0, 2] * px + R[1, 2] * py + R[2, 2] * pz
+            if abs(qx) > DEMI_POCHETTE or abs(qz) > DEMI_POCHETTE:
+                continue
+            # Projection dans la carte (repère de la lumière), puis PCF 3x3.
+            u = base[0, 0] * qx + base[0, 2] * qz
+            v = base[1, 0] * qx + base[1, 2] * qz
+            w = base[2, 0] * qx + base[2, 2] * qz
+            col = min(max(int(np.rint((u - origine[0]) / texel)), 1), n - 2)
+            lig = min(max(int(np.rint((v - origine[1]) / texel)), 1), n - 2)
+            z = 2.0 * (-w - d_min) / (d_max - d_min) - 1.0 - biais
+            eclaire = 0
+            for dl in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    if z <= carte[(lig + dl) * n + col + dc]:
+                        eclaire += 1
+            if eclaire < 9:
+                ys[k], xs[k], vis[k] = y, x, eclaire / 9.0
+                k += 1
+    return k

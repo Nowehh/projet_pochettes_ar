@@ -233,7 +233,7 @@ class Pipeline:
                     continue
                 ombre = pixels_pochette_ombre(p.carte, p.appel.vue, self.K_inv, self.largeur, self.hauteur, libres)
                 if ombre is not None:
-                    oy, ox, vis = ombre
+                    oy, ox, vis = ombre  # seuls les pixels à l'ombre, au moins en partie
                     facteur = 1.0 - FORCE_OMBRE * (1.0 - vis)
                     fond[oy, ox] = (fond[oy, ox] * facteur[:, None] + 0.5).astype(np.uint8)
         return composer(fond, ys, xs, couleurs), len(ys)
